@@ -79,38 +79,27 @@ fn the_index_the_order_and_the_pictures_are_right() {
         let to = segment + num(w[1].3) as usize;
         assert!(e.iter().any(|x| x.1 == to && x.0 as u64 == num(w[0].3)));
     }
-    // Each cue points at a cluster, and inside it at a key picture with that time.
+    // Each cue points at a cluster that has a key picture with that time.
     let mut cues = 0;
-    for w in e.windows(5).filter(|w| w[0].0 == 0xB3) {
-        let (time, to, inside) = (
-            num(w[0].3),
-            segment + num(w[3].3) as usize,
-            num(w[4].3) as usize,
-        );
+    for w in e.windows(4).filter(|w| w[0].0 == 0xB3) {
+        let (time, to) = (num(w[0].3), segment + num(w[3].3) as usize);
         let c = e
             .iter()
             .position(|x| x.1 == to && x.0 == 0x1F43B675)
             .unwrap();
         let start = num(e[c + 1].3);
-        let block = e.iter().find(|x| x.1 == e[c].2 + inside).unwrap();
         // (The last picture stands in a group, which names no other picture when it is a key.)
-        let v = if block.0 == 0xA0 {
-            e.iter().find(|x| x.1 == block.2).unwrap().3
-        } else {
-            block.3
-        };
-        assert!(
-            v[0] == 0x81
-                && if block.0 == 0xA0 {
-                    !e.iter().any(|x| x.0 == 0xFB)
-                } else {
-                    v[3] == 0x80
-                }
-        );
-        assert_eq!(
-            start as i64 + i16::from_be_bytes([v[1], v[2]]) as i64,
-            time as i64
-        );
+        let no_other = !e.iter().any(|x| x.0 == 0xFB);
+        let inside = e[c + 1..].iter().take_while(|x| x.0 != 0x1F43B675);
+        assert!(inside.filter(|x| x.0 == 0xA3 || x.0 == 0xA1).any(|x| {
+            let key = if x.0 == 0xA1 {
+                no_other
+            } else {
+                x.3[3] == 0x80
+            };
+            let at = start as i64 + i16::from_be_bytes([x.3[1], x.3[2]]) as i64;
+            x.3[0] == 0x81 && key && at == time as i64
+        }));
         cues += 1;
     }
     assert!(cues >= 3);

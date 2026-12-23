@@ -44,7 +44,6 @@ struct Picture {
 struct Cue {
     tick: u64,
     cluster: u64,
-    inside: u64,
 }
 
 struct Cluster {
@@ -291,15 +290,7 @@ impl<W: Write + Seek> Writer<W> {
         let (cluster, c) = (self.pos - self.segment, self.cluster.as_mut().unwrap());
         if p.key {
             c.awaits_key = false;
-            // The place inside the cluster counts from after the cluster's own id and size, so the
-            // Timestamp element comes first.
-            let mut time = Vec::new();
-            uint(&mut time, 0xE7, c.tick);
-            self.cues.push(Cue {
-                tick,
-                cluster,
-                inside: (time.len() + c.body.len()) as u64,
-            });
+            self.cues.push(Cue { tick, cluster });
         }
         let rel = (tick - c.tick) as i16;
         match end {
@@ -372,7 +363,8 @@ impl<W: Write + Seek> Writer<W> {
                     master(o, 0xB7, |o| {
                         uint(o, 0xF7, VIDEO as u64); // CueTrack
                         uint(o, 0xF1, c.cluster); // CueClusterPosition
-                        uint(o, 0xF0, c.inside); // CueRelativePosition
+                        // No CueRelativePosition: a reader that goes straight to the picture misses
+                        // the time of the cluster, and some then show the wrong picture.
                     });
                 });
             }
