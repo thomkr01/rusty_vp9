@@ -1,0 +1,12 @@
+[package]
+name = "rusty_vp9"
+description = "An offline VP9 encoder for finished recordings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints.clippy]
+# Kernels take planes, strides and sizes.
+too_many_arguments = "allow"

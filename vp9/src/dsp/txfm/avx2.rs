@@ -1,0 +1,275 @@
+//! AVX2 transform kernels: the generic 2-D DCT drivers on 8 lanes (4 for
+//! 4x4) for the 4x4 and 8x8 forwards and the 16-point low forward, the
+//! 16-bit forwards (`avx2_forward`, `narrow_forward`) for 16x16 and larger,
+//! the guarded 16-bit inverses (`avx2_inverse`) for 8x8 and larger, and
+//! quantisation by exact reciprocal multiplication.
+//!
+//! Kernel contract: see the `txfm` module docs.
+
+#![allow(
+    clippy::inline_always,
+    reason = "the storage loads and stores must inline into the ISA kernels"
+)]
+
+use core::arch::x86_64::{
+    __m256i, _mm_add_epi32, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_loadu_si128,
+    _mm_shuffle_epi32, _mm_storeu_si128, _mm256_abs_epi16, _mm256_abs_epi32, _mm256_add_epi16,
+    _mm256_add_epi32, _mm256_and_si256, _mm256_blend_epi32, _mm256_castsi256_si128,
+    _mm256_cmpeq_epi16, _mm256_cmpeq_epi32, _mm256_cvtepi16_epi32, _mm256_extracti128_si256,
+    _mm256_loadu_si256, _mm256_madd_epi16, _mm256_min_epi32, _mm256_min_epu16, _mm256_mul_epu32,
+    _mm256_mulhi_epi16, _mm256_packs_epi32, _mm256_permute4x64_epi64, _mm256_set1_epi16,
+    _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_sign_epi16,
+    _mm256_sign_epi32, _mm256_sll_epi32, _mm256_slli_epi64, _mm256_srai_epi16, _mm256_srl_epi16,
+    _mm256_srl_epi64, _mm256_srli_epi64, _mm256_storeu_si256, _mm256_sub_epi16, _mm256_sub_epi32,
+};
+
+use super::scalar::{fix_dc, quantize_tail};
+use super::{QuantStorage, QuantTerms, Reciprocal, TxfmFns, WordQuant, avx2_forward, generic};
+use crate::dsp::simd::avx2::{I32x4, I32x8};
+
+/// The AVX2 transform table.
+///
+/// # Safety
+///
+/// The CPU must support AVX2 (`Isa::Avx2.is_supported()`).
+pub(crate) unsafe fn txfm_fns() -> TxfmFns {
+    TxfmFns {
+        quantize_from_widening: quantize_from_words::<i32>,
+        forward_dct_raster: [
+            forward_4_raster,
+            forward_8_raster,
+            avx2_forward::forward_16_raster,
+            avx2_forward::forward_32_raster,
+        ],
+    }
+}
+
+/// Raster-storing forward DCTs (VP9's layout, no scratch or transpose).
+macro_rules! avx2_raster {
+    ($($name:ident, $layout:ident, $lanes:ty);*) => {$(
+        #[target_feature(enable = "avx2")]
+        unsafe fn $name(residual: &[i16], stride: usize, out: &mut [i16]) {
+            // SAFETY: AVX2 is enabled for this function.
+            unsafe { generic::$layout::<$lanes>(residual, stride, out) }
+        }
+    )*};
+}
+
+avx2_raster!(forward_4_raster, forward_4_layout, I32x4; forward_8_raster, forward_8_layout, I32x8);
+
+/// Quantiser storage loaded and stored eight 32-bit lanes at a time.
+pub(super) trait Lanes8: QuantStorage {
+    /// Eight values at `src`, sign-extended to 32 bits.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 is enabled; `src` holds eight values.
+    unsafe fn load8(src: *const Self) -> __m256i;
+    /// Store eight 32-bit lanes (each fitting `Self`) at `dst`.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 is enabled; `dst` holds eight values.
+    unsafe fn store8(dst: *mut Self, lanes: __m256i);
+
+    /// Store sixteen signed word lanes, widening only when the output
+    /// storage requires it.
+    ///
+    /// # Safety
+    ///
+    /// AVX2 is enabled; `dst` holds sixteen values.
+    unsafe fn store16_words(dst: *mut Self, lanes: __m256i);
+}
+
+impl Lanes8 for i32 {
+    #[inline(always)]
+    unsafe fn load8(src: *const Self) -> __m256i {
+        // SAFETY: caller contract.
+        unsafe { _mm256_loadu_si256(src.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn store8(dst: *mut Self, lanes: __m256i) {
+        // SAFETY: caller contract.
+        unsafe { _mm256_storeu_si256(dst.cast(), lanes) }
+    }
+
+    #[inline(always)]
+    unsafe fn store16_words(dst: *mut Self, lanes: __m256i) {
+        // SAFETY: the caller provides two writable groups of eight dwords.
+        unsafe {
+            let low = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(lanes));
+            let high = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(lanes));
+            _mm256_storeu_si256(dst.cast(), low);
+            _mm256_storeu_si256(dst.add(8).cast(), high);
+        }
+    }
+}
+
+impl Lanes8 for i16 {
+    #[inline(always)]
+    unsafe fn load8(src: *const Self) -> __m256i {
+        // SAFETY: caller contract (16 bytes).
+        unsafe { _mm256_cvtepi16_epi32(_mm_loadu_si128(src.cast())) }
+    }
+    #[inline(always)]
+    unsafe fn store8(dst: *mut Self, lanes: __m256i) {
+        // `packs` narrows within each 128-bit half; the permute gathers
+        // the two low quadwords. Exact: every lane fits 16 bits.
+        // SAFETY: caller contract (16 bytes).
+        unsafe {
+            let packed = _mm256_permute4x64_epi64::<0b1000>(_mm256_packs_epi32(lanes, lanes));
+            _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(packed));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store16_words(dst: *mut Self, lanes: __m256i) {
+        // SAFETY: the caller provides sixteen writable words.
+        unsafe { _mm256_storeu_si256(dst.cast(), lanes) };
+    }
+}
+
+/// Quantise: an exact multiply-and-shift division (`Reciprocal`) on 8
+/// coefficients at a time from coefficient 0 at the AC step, the reference
+/// division on the ragged tail, then the DC fix-up (`fix_dc`), from `src`
+/// into `dst`.
+///
+/// # Safety
+///
+/// `src` and `dst` hold `len` values; they are either disjoint or equal
+/// (in place): each vector is loaded before its levels are stored.
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_levels<S: Lanes8, D: Lanes8>(
+    src: *const S,
+    dst: *mut D,
+    len: usize,
+    q: &QuantTerms,
+) -> u32 {
+    let Some(reciprocal) = Reciprocal::new(q.ac.divisor) else {
+        // SAFETY: forwarded contract.
+        return unsafe { quantize_tail(src, dst, 0, len, q) };
+    };
+    if len == 0 {
+        return 0;
+    }
+    // SAFETY: `len >= 1`; read before the vector pass overwrites it.
+    let dc = unsafe { (*src).widen() };
+    let input_shift = _mm_cvtsi32_si128(q.input_shift as i32);
+    let result_shift = _mm_cvtsi32_si128(reciprocal.shift as i32);
+    let multiplier = _mm256_set1_epi64x(i64::from(reciprocal.multiplier));
+    let offset = _mm256_set1_epi32(q.ac.offset as i32);
+    let max_level = _mm256_set1_epi32(q.ac.cap);
+    let done = len / 8 * 8;
+    // Zero levels counted per lane (each all-ones compare mask subtracts
+    // -1) and summed once at the end: the generic x86-64 baseline has no
+    // POPCNT, so a per-vector `count_ones` of the movemask would cost a
+    // software popcount.
+    let mut zeros = _mm256_setzero_si256();
+    for i in (0..done).step_by(8) {
+        // SAFETY: `i + 8 <= len`; loaded before the store below.
+        let c = unsafe { S::load8(src.add(i)) };
+        let numerator =
+            _mm256_add_epi32(_mm256_sll_epi32(_mm256_abs_epi32(c), input_shift), offset);
+        // 32x32 -> 64-bit products of the even and odd lanes, then the shift.
+        let even = _mm256_srl_epi64(_mm256_mul_epu32(numerator, multiplier), result_shift);
+        let odd = _mm256_srl_epi64(
+            _mm256_mul_epu32(_mm256_srli_epi64::<32>(numerator), multiplier),
+            result_shift,
+        );
+        let quotient = _mm256_blend_epi32::<0b1010_1010>(even, _mm256_slli_epi64::<32>(odd));
+        let signed = _mm256_sign_epi32(_mm256_min_epi32(quotient, max_level), c);
+        // SAFETY: `i + 8 <= len`.
+        unsafe { D::store8(dst.add(i), signed) };
+        zeros = _mm256_sub_epi32(zeros, _mm256_cmpeq_epi32(signed, _mm256_setzero_si256()));
+    }
+    let nonzero = done as u32 - horizontal_sum(zeros) as u32;
+    // SAFETY: forwarded contract.
+    let nonzero = nonzero + unsafe { quantize_tail(src, dst, done, len, q) };
+    if done == 0 {
+        // The tail quantised coefficient 0 at the DC step.
+        nonzero
+    } else {
+        // SAFETY: the vector pass wrote `dst[0]`.
+        unsafe { fix_dc(dst, dc, nonzero, q) }
+    }
+}
+
+/// The sum of the eight 32-bit lanes of `lanes`, in registers (a store
+/// and eight scalar adds were most of a 4x4 block's quantiser cost).
+#[inline(always)]
+fn horizontal_sum(lanes: __m256i) -> i32 {
+    // SAFETY: AVX2 is enabled (callers' target feature); register only.
+    unsafe {
+        let half = _mm_add_epi32(
+            _mm256_castsi256_si128(lanes),
+            _mm256_extracti128_si256::<1>(lanes),
+        );
+        let quarter = _mm_add_epi32(half, _mm_shuffle_epi32::<0b0100_1110>(half));
+        let eighth = _mm_add_epi32(quarter, _mm_shuffle_epi32::<0b1011_0001>(quarter));
+        _mm_cvtsi128_si32(eighth)
+    }
+}
+
+/// Quantise sixteen coefficients in word lanes when every possible
+/// magnitude fits the certified reciprocal. Other terms use the wider path.
+///
+/// # Safety
+/// The source and destination hold len values and are disjoint or equal.
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_words<D: Lanes8>(
+    src: *const i16,
+    dst: *mut D,
+    len: usize,
+    q: &QuantTerms,
+) -> u32 {
+    let Some(terms) = WordQuant::new(len, q) else {
+        // SAFETY: same source and destination contract.
+        return unsafe { quantize_levels(src, dst, len, q) };
+    };
+    // SAFETY: the vector path has at least sixteen coefficients.
+    let dc = i32::from(unsafe { *src });
+    let offset = _mm256_set1_epi16(terms.rounding as i16);
+    let reciprocal = _mm256_set1_epi16(terms.reciprocal as i16);
+    let shift = _mm_cvtsi32_si128(terms.shift as i32);
+    let cap = _mm256_set1_epi16(q.ac.cap as i16);
+    let zero = _mm256_setzero_si256();
+    let mut zeros = zero;
+    let done = len / 16 * 16;
+    for i in (0..done).step_by(16) {
+        // SAFETY: exactly sixteen coefficients fit in both buffers at i.
+        unsafe {
+            let c = _mm256_loadu_si256(src.add(i).cast());
+            let numerator = _mm256_add_epi16(_mm256_abs_epi16(c), offset);
+            // Every reciprocal has its high bit set. Interpret both
+            // operands as signed, then add the two unsigned corrections
+            // in the high word. LLVM keeps this multiply in word lanes.
+            let correction = _mm256_and_si256(_mm256_srai_epi16::<15>(numerator), reciprocal);
+            let high = _mm256_mulhi_epi16(numerator, reciprocal);
+            let quotient = _mm256_srl_epi16(
+                _mm256_add_epi16(_mm256_add_epi16(high, numerator), correction),
+                shift,
+            );
+            let signed = _mm256_sign_epi16(_mm256_min_epu16(quotient, cap), c);
+            D::store16_words(dst.add(i), signed);
+            zeros = _mm256_sub_epi16(zeros, _mm256_cmpeq_epi16(signed, zero));
+        }
+    }
+    let counted = horizontal_sum(_mm256_madd_epi16(zeros, _mm256_set1_epi16(1)));
+    // SAFETY: the tail lies within both buffers and the vector pass wrote DC.
+    unsafe {
+        let nonzero = done as u32 - counted as u32 + quantize_tail(src, dst, done, len, q);
+        fix_dc(dst, dc, nonzero, q)
+    }
+}
+
+/// Quantise from separate 16-bit coefficients.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn quantize_from_words<D: Lanes8>(
+    coeffs: &[i16],
+    q: &QuantTerms,
+    out: &mut [D],
+) -> u32 {
+    let out = &mut out[..coeffs.len()];
+    // SAFETY: both slices hold coeffs.len() values.
+    unsafe { quantize_words(coeffs.as_ptr(), out.as_mut_ptr(), coeffs.len(), q) }
+}
