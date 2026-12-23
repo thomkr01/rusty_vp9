@@ -1,7 +1,7 @@
 //! Reads the written file back and checks what players rely on.
 
-use crate::Movie;
-use rusty_vp9::Decoder;
+use crate::{CodedMovie, Movie};
+use rusty_vp9::{Decoder, PlaneIndex};
 use std::io::{Cursor, ErrorKind};
 use std::sync::atomic::Ordering;
 
@@ -254,11 +254,11 @@ fn missing_sound_does_not_hold_the_pictures() {
     for i in 0..400 {
         m.picture(&picture(i), i * 1_000_000_000).unwrap();
         if i == 200 {
-            middle = m.file.waiting();
+            middle = m.out.file.waiting();
         }
     }
     // It does not grow.
-    assert!(m.file.waiting() < middle * 3 / 2);
+    assert!(m.out.file.waiting() < middle * 3 / 2);
     // The last pictures and their sound may still wait.
     let written = m.finish(400_000_000_000).unwrap().into_inner();
     let mut found = Vec::new();
@@ -307,9 +307,60 @@ fn sound_that_comes_after_a_long_still_picture_is_kept() {
     let mut m = new(true);
     m.picture(&picture(0), 0).unwrap();
     m.picture(&picture(1), 90_000_000_000).unwrap();
-    assert_eq!(m.sound.as_ref().unwrap().given(), 0);
+    assert_eq!(m.out.sound.as_ref().unwrap().given(), 0);
     // A day more than the last one, and a bit: refused, but the file goes on.
     assert!(m.picture(&picture(2), 86_491_000_000_000).is_err());
     m.sound(0, &tone(90 * 48_000)).unwrap();
     m.finish(91_000_000_000).unwrap();
+}
+
+#[test]
+fn pictures_that_are_coded_already_make_the_same_file() {
+    let mut whole = new(true);
+    let mut from_coded = CodedMovie::new(Cursor::new(Vec::new()), 48, 32, true).unwrap();
+    let mut coder = new(false).pictures;
+    let mut next = new(false).next;
+    let mut packets = Vec::new();
+    for i in 0..40 {
+        whole.picture(&picture(i), i * 40_000_000).unwrap();
+        let (y, uv) = (&picture(i)[..48 * 32], &picture(i)[48 * 32..]);
+        for (index, step, first, from) in [
+            (PlaneIndex::Y, 1, 0, y),
+            (PlaneIndex::U, 2, 0, uv),
+            (PlaneIndex::V, 2, 1, uv),
+        ] {
+            let mut plane = next.plane_mut(index).view_mut();
+            let wide = plane.width();
+            for (n, row) in from.chunks_exact(wide * step).enumerate() {
+                for (to, v) in plane
+                    .row_mut(n)
+                    .iter_mut()
+                    .zip(row[first..].iter().step_by(step))
+                {
+                    *to = *v;
+                }
+            }
+        }
+        packets.extend(coder.push(&next).unwrap());
+    }
+    packets.extend(coder.finish().unwrap());
+    let pcm = tone(76_800);
+    whole.sound(0, &pcm).unwrap();
+    from_coded.sound(0, &pcm).unwrap();
+    for (i, p) in packets.into_iter().enumerate() {
+        from_coded
+            .picture(p.data, i as u64 * 40_000_000, p.key)
+            .unwrap();
+    }
+    let [a, b] = [
+        whole.finish(1_600_000_000),
+        from_coded.finish(1_600_000_000),
+    ];
+    assert!(a.unwrap().into_inner() == b.unwrap().into_inner());
+}
+
+#[test]
+fn coded_pictures_begin_with_a_key_picture() {
+    let mut m = CodedMovie::new(Cursor::new(Vec::new()), 48, 32, false).unwrap();
+    assert!(m.picture(vec![1], 0, false).is_err());
 }

@@ -19,7 +19,8 @@ movie.finish(end_ns)?;
 The quality goes from 0 (best) to 255 (smallest). To stop from another thread, set the flag that
 `Movie::stopper` returns.
 
-The encoder is slower than real time on large pictures. It is not for live recording.
+The encoder is slower than real time on large pictures. It is not for live recording. `CodedMovie`
+writes the same file from the VP9 pictures of another encoder, such as a live one.
 
 ## Limits
 
